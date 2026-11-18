@@ -9,8 +9,11 @@ import asyncio
 import base64
 import json
 import os
+import sys
 import threading
 import uuid
+from datetime import datetime
+from pathlib import Path
 
 import boto3
 from dotenv import load_dotenv
@@ -24,15 +27,32 @@ from aws_sdk_bedrock_runtime.models import (
     InvokeModelWithBidirectionalStreamOperationInput,
 )
 
+from scenarios import DEFAULT_SCENARIO, SCENARIOS
+
 load_dotenv()  # reads AWS keys and options from .env in this folder
 
 REGION = os.getenv("AWS_REGION", "us-east-1")
 MODEL_ID = os.getenv("NOVA_SONIC_MODEL_ID", "amazon.nova-2-sonic-v1:0")  # or amazon.nova-sonic-v1:0
 VOICE_ID = os.getenv("NOVA_VOICE", "matthew")
-SYSTEM_PROMPT = (
-    "You are a friendly voice assistant. Keep answers short and conversational, "
-    "usually two or three sentences."
-)
+FEEDBACK_MODEL_ID = os.getenv("NOVA_FEEDBACK_MODEL_ID", "us.amazon.nova-pro-v1:0")
+
+# `python nova_sonic_voice.py` runs the default scenario; `... chat` is a plain assistant.
+SCENARIO_NAME = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_SCENARIO
+if SCENARIO_NAME == "chat":
+    SCENARIO = None
+    SYSTEM_PROMPT = (
+        "You are a friendly voice assistant. Keep answers short and conversational, "
+        "usually two or three sentences."
+    )
+elif SCENARIO_NAME in SCENARIOS:
+    SCENARIO = SCENARIOS[SCENARIO_NAME]
+    SYSTEM_PROMPT = SCENARIO["system_prompt"]
+else:
+    raise SystemExit(f"Unknown scenario '{SCENARIO_NAME}'. Options: chat, {', '.join(SCENARIOS)}")
+
+TRANSCRIPT: list[dict] = []  # {"time", "speaker", "text"}: used for feedback and saved to logs/
+STARTED_AT = datetime.now()
+LOG_DIR = Path(__file__).parent / "logs"
 
 IN_RATE, OUT_RATE = 16000, 24000
 CHUNK_FRAMES = 512  # 32 ms of 16 kHz mono audio
@@ -66,7 +86,7 @@ class Player:
 
     def start(self) -> None:
         self._stream.start()
-
+    
     def stop(self) -> None:
         self._stream.stop()
         self._stream.close()
@@ -182,8 +202,11 @@ class SonicSession:
                     print("   (interrupted)")
                 elif self.role == "USER":
                     print(f"You:  {text}")
+                    add_turn("Learner", text)
                 elif self.role == "ASSISTANT" and self.stage == "SPECULATIVE":
-                    print(f"Nova: {text}")
+                    print(f"{SPEAKER}: {text}")
+                elif self.role == "ASSISTANT" and self.stage == "FINAL":
+                    add_turn(SPEAKER, text)
             elif "audioOutput" in event:
                 self.player.add(base64.b64decode(event["audioOutput"]["content"]))
             elif "contentEnd" in event and event["contentEnd"].get("stopReason") == "INTERRUPTED":
@@ -214,7 +237,10 @@ async def main() -> None:
 
     session.player.start()
     print(f"Connected to {MODEL_ID} in {REGION} (voice: {VOICE_ID}).")
-    print("Start talking. Press Ctrl+C to quit. Headphones recommended.\n")
+    if SCENARIO:
+        print("Start talking. Press Ctrl+C once you've made your decision to get feedback.\n")
+    else:
+        print("Start talking. Press Ctrl+C to quit. Headphones recommended.\n")
 
     tasks = [asyncio.create_task(session.stream_mic()), asyncio.create_task(session.receive())]
     try:
@@ -223,13 +249,88 @@ async def main() -> None:
             if t.exception():
                 print(f"\nSession ended with an error: {t.exception()}")
     finally:
-        for t in tasks:
-            t.cancel()
-        await session.close()
+        tasks[0].cancel()  # stop the mic first
+        await session.close()  # tell Bedrock the session is over, which ends the output stream
+        try:
+            await asyncio.wait_for(tasks[1], timeout=3)
+        except BaseException:
+            pass
+
+
+SPEAKER = "Sam" if SCENARIO else "Nova"
+
+
+def show_briefing() -> None:
+    line = "=" * 72
+    print(f"{line}\nSCENARIO: {SCENARIO['title']}\n{line}\n{SCENARIO['briefing']}\n")
+    print(f"{SCENARIO['chart']}\n{line}\n")
+    input("Read the briefing, then press Enter to step up to the tool... ")
+
+
+def add_turn(speaker: str, text: str) -> None:
+    TRANSCRIPT.append({"time": datetime.now().isoformat(timespec="seconds"), "speaker": speaker, "text": text})
+
+
+def give_feedback() -> str | None:
+    """Grade the conversation against the scenario rubric with a Nova text model."""
+    if not SCENARIO or not any(t["speaker"] == "Learner" for t in TRANSCRIPT):
+        return None
+    print("\nGenerating feedback...\n")
+    conversation = "\n".join(f"{t['speaker']}: {t['text']}" for t in TRANSCRIPT)
+    prompt = (
+        f"{SCENARIO['rubric']}\n\nTRANSCRIPT (speech-to-text, may contain small errors):\n{conversation}\n\n"
+        "Write short feedback addressed to the learner as 'you', in plain text with no markdown:\n"
+        "1. Decision: what they decided and whether it contained the problem.\n"
+        "2. What went well (2-3 points, quote them where possible).\n"
+        "3. What to improve (2-3 points, with what a strong engineer would have said).\n"
+        "4. Likely outcome in the fab given their choices.\n"
+        "5. Overall score out of 10."
+    )
+    try:
+        client = boto3.client("bedrock-runtime", region_name=REGION)
+        response = client.converse(
+            modelId=FEEDBACK_MODEL_ID,
+            messages=[{"role": "user", "content": [{"text": prompt}]}],
+            inferenceConfig={"maxTokens": 800, "temperature": 0.3},
+        )
+        feedback = response["output"]["message"]["content"][0]["text"]
+        print(feedback)
+        return feedback
+    except Exception as e:
+        print(f"Could not generate feedback: {e}")
+        return None
+
+
+def save_session(feedback: str | None) -> None:
+    """Write the transcript and feedback to logs/ as a readable .txt and a .json for analysis."""
+    if not TRANSCRIPT:
+        return
+    LOG_DIR.mkdir(exist_ok=True)
+    stem = LOG_DIR / f"{STARTED_AT:%Y-%m-%d_%H%M%S}_{SCENARIO_NAME}"
+    record = {
+        "scenario": SCENARIO_NAME,
+        "started_at": STARTED_AT.isoformat(timespec="seconds"),
+        "ended_at": datetime.now().isoformat(timespec="seconds"),
+        "voice_model": MODEL_ID,
+        "feedback_model": FEEDBACK_MODEL_ID if feedback else None,
+        "transcript": TRANSCRIPT,
+        "feedback": feedback,
+    }
+    stem.with_suffix(".json").write_text(json.dumps(record, indent=2))
+    lines = [f"Scenario: {SCENARIO_NAME}", f"Started:  {record['started_at']}", f"Ended:    {record['ended_at']}",
+             "", "TRANSCRIPT", ""]
+    lines += [f"[{t['time'][11:]}] {t['speaker']}: {t['text']}" for t in TRANSCRIPT]
+    if feedback:
+        lines += ["", "FEEDBACK", "", feedback]
+    stem.with_suffix(".txt").write_text("\n".join(lines) + "\n")
+    print(f"\nSaved transcript and feedback to {stem.relative_to(Path.cwd()) if stem.is_relative_to(Path.cwd()) else stem}.txt (and .json)")
 
 
 if __name__ == "__main__":
+    if SCENARIO:
+        show_briefing()
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
-        print("\nBye!")
+        print("\nSession ended.")
+    save_session(give_feedback())

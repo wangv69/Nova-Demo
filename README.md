@@ -1,6 +1,7 @@
 # Nova Demo
 
-Voice chat with Amazon Nova Sonic.
+Voice training simulator built on Amazon Nova Sonic. A new-grad engineer talks through a
+fab scenario with an AI mentor, then gets feedback on how they handled it.
 
 ## Run the demo
 
@@ -19,11 +20,19 @@ Voice chat with Amazon Nova Sonic.
    uv pip install -r requirements.txt
    ```
 
-3. **Start the voice chat:**
+3. **Run the scenario:**
 
    ```bash
    .venv/bin/python nova_sonic_voice.py
    ```
 
-   Allow microphone access when macOS asks, wear headphones, and start talking.
-   Press `Ctrl+C` to quit.
+   Read the briefing and spec chart, press Enter, and talk to Sam, your mentor at the etch tool.
+   When you've made your decision, press `Ctrl+C` to end and get feedback.
+   Allow microphone access when macOS asks, and wear headphones.
+
+   For a plain voice chat with no scenario, run `.venv/bin/python nova_sonic_voice.py chat`.
+
+Each session's transcript and feedback are saved to `logs/` as a `.txt` (to read) and a `.json`
+(for analysis). `logs/` is git-ignored.
+
+Scenarios live in `scenarios.py`. The numbers and hidden facts in the first scenario are placeholders.
